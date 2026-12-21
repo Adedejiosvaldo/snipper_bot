@@ -37,6 +37,7 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
 };
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.sniperReady = exports.activeSockets = void 0;
+exports.parseActiveDays = parseActiveDays;
 exports.emitLog = emitLog;
 exports.startBotForUser = startBotForUser;
 exports.refreshSniperReadiness = refreshSniperReadiness;
@@ -46,7 +47,7 @@ const baileys_1 = __importStar(require("@whiskeysockets/baileys"));
 const pino_1 = __importDefault(require("pino"));
 const path_1 = __importDefault(require("path"));
 const fs_1 = __importDefault(require("fs"));
-const database_1 = __importDefault(require("./database"));
+const database_1 = __importStar(require("./database"));
 const qrcode_1 = __importDefault(require("qrcode"));
 const node_cache_1 = __importDefault(require("node-cache"));
 const sessionsDir = path_1.default.join(__dirname, "..", "sessions");
@@ -57,7 +58,47 @@ exports.activeSockets = new Map();
 const reconnectAttempts = new Map();
 exports.sniperReady = new Map();
 const activeConfigs = new Map();
+const lastWarmAt = new Map();
+const DAY_NAMES = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+function parseActiveDays(raw) {
+    const str = typeof raw === "string" && raw.length ? raw : "1,2,3,4,5";
+    return new Set(str
+        .split(",")
+        .map((d) => parseInt(d, 10))
+        .filter((d) => d >= 0 && d <= 6));
+}
+function toActiveConfig(user) {
+    return {
+        target_group_id: user.target_group_id,
+        delay_tier: user.delay_tier,
+        name: user.name,
+        active_days: parseActiveDays(user.active_days),
+    };
+}
+// Africa/Lagos is fixed UTC+1 (no DST) — shift once, read UTC fields. Much
+// cheaper than toLocaleString() on the hot path.
+function lagosNow() {
+    const d = new Date(Date.now() + 3600_000);
+    return {
+        day: d.getUTCDay(),
+        hours: d.getUTCHours(),
+        minutes: d.getUTCMinutes(),
+        totalMins: d.getUTCHours() * 60 + d.getUTCMinutes(),
+        dateStr: d.toISOString().slice(0, 10),
+    };
+}
+const firedToday = new Map(); // userId -> "YYYY-MM-DD" last fired
 const MAX_RECONNECT_ATTEMPTS = 5;
+// Sniper Window Configuration (Africa/Lagos timezone)
+const SNIPER_WINDOW_START_HOUR = 15; // 3 PM
+const SNIPER_WINDOW_START_MIN = 58; // 3:58 PM
+const SNIPER_WINDOW_END_HOUR = 16; // 4 PM
+const SNIPER_WINDOW_END_MIN = 5; // 4:05 PM
+const WINDOW_START = SNIPER_WINDOW_START_HOUR * 60 + SNIPER_WINDOW_START_MIN;
+const WINDOW_END = SNIPER_WINDOW_END_HOUR * 60 + SNIPER_WINDOW_END_MIN;
+// Re-warm Signal sessions/device lists in the lead-up to the window
+const PREWARM_LEAD_MINS = 20;
+const PREWARM_EVERY_MS = 4 * 60_000;
 // Group metadata cache — stores participant lists + addressing_mode to prevent
 // WhatsApp from rate-limiting us and to enable proper LID addressing
 const groupCache = new node_cache_1.default({ stdTTL: 5 * 60, useClones: false });
@@ -70,18 +111,20 @@ function emitLog(userId, level, message) {
         console.warn(`[${userId}] ${message}`);
     else
         console.log(`[${userId}] ${message}`);
+    (0, database_1.insertLog)(userId, level, formattedMsg);
     if (global.io) {
         global.io.emit(`sniper-log-${userId}`, {
             level,
             message: formattedMsg,
+            created_at: Date.now(),
         });
     }
 }
-async function sendWithRetry(sock, groupId, name, userId, maxRetries) {
+async function sendWithRetry(sock, groupId, name, userId, maxRetries, unlockAt) {
     for (let attempt = 1; attempt <= maxRetries; attempt++) {
         try {
             await sock.sendMessage(groupId, { text: name });
-            emitLog(userId, "info", `🚀 Sent Payload: "${name}" (attempt ${attempt}/${maxRetries})`);
+            emitLog(userId, "info", `🚀 Sent "${name}"${unlockAt ? ` — ${Date.now() - unlockAt}ms after unlock` : ""} (attempt ${attempt}/${maxRetries})`);
             return;
         }
         catch (e) {
@@ -95,7 +138,7 @@ async function sendWithRetry(sock, groupId, name, userId, maxRetries) {
                 return;
             }
             if (isSessionError && attempt < maxRetries) {
-                emitLog(userId, "warn", `⏳ Signal session not ready (LID sync). Retrying in 5s... (${attempt}/${maxRetries})`);
+                emitLog(userId, "warn", `⏳ Signal session not ready (LID sync). Retrying in 300ms... (${attempt}/${maxRetries})`);
                 // Re-fetch group metadata to refresh addressing_mode and participant cache
                 try {
                     const meta = await sock.groupMetadata(groupId);
@@ -104,16 +147,32 @@ async function sendWithRetry(sock, groupId, name, userId, maxRetries) {
                 catch {
                     // ignore
                 }
-                await new Promise((r) => setTimeout(r, 5000));
+                await new Promise((r) => setTimeout(r, 300));
             }
             else {
                 emitLog(userId, "error", `❌ Failed to send (attempt ${attempt}/${maxRetries}): ${msg}`);
                 if (attempt < maxRetries)
-                    await new Promise((r) => setTimeout(r, 3000));
+                    await new Promise((r) => setTimeout(r, 300));
                 else
                     return;
             }
         }
+    }
+}
+// Pre-fetch every participant's device list and Signal session so the
+// first send at fire time needs zero extra network round-trips
+// (no usync query, no prekey fetch) — just encrypt + push.
+async function prewarmSignalSessions(sock, userId, meta) {
+    try {
+        const started = Date.now();
+        const devices = await sock.getUSyncDevices(meta.participants.map((p) => p.id), false, false);
+        const server = meta.addressingMode === "lid" ? "lid" : "s.whatsapp.net";
+        const jids = devices.map(({ user, device }) => (0, baileys_1.jidEncode)(user, server, device));
+        const fetched = await sock.assertSessions(jids, false);
+        emitLog(userId, "info", `🔐 Pre-warmed ${jids.length} device sessions${fetched ? " (new keys fetched)" : ""} in ${Date.now() - started}ms`);
+    }
+    catch (e) {
+        emitLog(userId, "warn", `⚠️ Session pre-warm skipped: ${e?.message}`);
     }
 }
 async function warmupGroupSession(sock, userId, groupId, maxAttempts = 12) {
@@ -122,6 +181,8 @@ async function warmupGroupSession(sock, userId, groupId, maxAttempts = 12) {
             const meta = await sock.groupMetadata(groupId);
             groupCache.set(groupId, meta);
             emitLog(userId, "info", `🔑 Group "${meta.subject}" cached (${meta.participants.length} members)`);
+            await prewarmSignalSessions(sock, userId, meta);
+            lastWarmAt.set(userId, Date.now());
             return true;
         }
         catch (e) {
@@ -131,6 +192,33 @@ async function warmupGroupSession(sock, userId, groupId, maxAttempts = 12) {
     }
     emitLog(userId, "error", `❌ Failed to warm up after ${maxAttempts} attempts`);
     return false;
+}
+// Shared fire routine — called from the raw-socket fast path AND the
+// groups.update fallback. firedToday guard makes it idempotent.
+function tryFire(sock, userId, source) {
+    const cfg = activeConfigs.get(userId);
+    if (!cfg)
+        return;
+    const now = lagosNow();
+    if (firedToday.get(userId) === now.dateStr)
+        return; // silent: already fired
+    if (!cfg.active_days.has(now.day)) {
+        emitLog(userId, "warn", `📅 ${DAY_NAMES[now.day]} is not an active day. Holding fire.`);
+        return;
+    }
+    if (now.totalMins < WINDOW_START || now.totalMins > WINDOW_END) {
+        emitLog(userId, "warn", `⏰ Outside sniper window (${now.hours}:${String(now.minutes).padStart(2, "0")}). Window: 3:58 PM - 4:05 PM.`);
+        return;
+    }
+    firedToday.set(userId, now.dateStr);
+    const unlockAt = Date.now();
+    const fire = () => sendWithRetry(sock, cfg.target_group_id, cfg.name, userId, 3, unlockAt).catch((err) => emitLog(userId, "error", `Fire error: ${err?.message}`));
+    if (cfg.delay_tier > 0)
+        setTimeout(fire, cfg.delay_tier);
+    else
+        fire();
+    // Log AFTER send is dispatched so DB/socket I/O never delays the shot
+    setImmediate(() => emitLog(userId, "info", `⚡ GROUP UNLOCKED (${source})! Armed: ${exports.sniperReady.get(userId) || false}. FIRING in ${cfg.delay_tier}ms`));
 }
 async function startBotForUser(rawUserId, options = {}) {
     // Sanitize: strip +, spaces, dashes, parens — Baileys requires pure digits
@@ -145,11 +233,17 @@ async function startBotForUser(rawUserId, options = {}) {
             const { state, saveCreds } = await (0, baileys_1.useMultiFileAuthState)(userSessionDir);
             const { version, isLatest } = await (0, baileys_1.fetchLatestBaileysVersion)();
             console.log(`[${userId}] Using WA Web v${version.join(".")}, isLatest: ${isLatest}`);
+            const silentLogger = (0, pino_1.default)({ level: "silent" });
             const sock = (0, baileys_1.default)({
                 version,
-                auth: state,
+                // In-memory key cache: avoids disk reads/writes on every encrypt
+                auth: {
+                    creds: state.creds,
+                    keys: (0, baileys_1.makeCacheableSignalKeyStore)(state.keys, silentLogger),
+                },
+                userDevicesCache: new node_cache_1.default({ stdTTL: 60 * 60, useClones: false }),
                 // Suppress Baileys internal decryption errors (e.g. Bad MAC/SessionError)
-                logger: (0, pino_1.default)({ level: "silent" }),
+                logger: silentLogger,
                 printQRInTerminal: false,
                 browser: ["Mac OS", "Chrome", "110.0.5481.177"],
                 // Fix for 515/428 connection drops and Bad MAC decryption errors
@@ -177,30 +271,39 @@ async function startBotForUser(rawUserId, options = {}) {
                     console.error(`[${userId}] Failed to request pairing code:`, e?.message);
                 }
             }
-            // --- Cache group metadata on updates (prevents rate limits) ---
-            sock.ev.on("groups.update", async (updates) => {
-                for (const update of updates) {
-                    try {
-                        const metadata = await sock.groupMetadata(update.id);
-                        groupCache.set(update.id, metadata);
-                    }
-                    catch {
-                        // ignore
+            // --- SNIPER LOGIC + metadata cache refresh ---
+            sock.ev.on("groups.update", (updates) => {
+                // Fallback path (fast path below normally fires first)
+                const cfg = activeConfigs.get(userId);
+                if (cfg) {
+                    for (const update of updates) {
+                        if (update.id === cfg.target_group_id &&
+                            update.announce === false) {
+                            tryFire(sock, userId, "event");
+                        }
                     }
                 }
-                // --- SNIPER LOGIC (Optimized Hot Path) ---
-                const userConfig = activeConfigs.get(userId);
-                if (!userConfig)
-                    return;
+                // ✅ ASYNC BACKGROUND: refresh metadata cache AFTER firing (non-blocking)
                 for (const update of updates) {
-                    if (update.id === userConfig.target_group_id &&
-                        update.announce === false) {
-                        const isReady = exports.sniperReady.get(userId) || false;
-                        emitLog(userId, "info", `⚡ GROUP UNLOCKED! Armed: ${isReady}. FIRING in ${userConfig.delay_tier}ms`);
-                        setTimeout(async () => {
-                            await sendWithRetry(sock, userConfig.target_group_id, userConfig.name, userId, 10);
-                        }, userConfig.delay_tier);
-                    }
+                    sock
+                        .groupMetadata(update.id)
+                        .then((meta) => {
+                        groupCache.set(update.id, meta);
+                    })
+                        .catch(() => { });
+                }
+            });
+            // ⚡ RAW FAST PATH: inspect the notification stanza the instant it is
+            // decoded off the websocket — before Baileys' mutex, ack, stub-message
+            // processing and event buffering that precede "groups.update".
+            sock.ws.on("CB:notification", (node) => {
+                if (node.attrs?.type !== "w:gp2")
+                    return;
+                const cfg = activeConfigs.get(userId);
+                if (!cfg || node.attrs.from !== cfg.target_group_id)
+                    return;
+                if ((0, baileys_1.getBinaryNodeChild)(node, "not_announcement")) {
+                    tryFire(sock, userId, "raw");
                 }
             });
             sock.ev.on("group-participants.update", async (event) => {
@@ -236,25 +339,25 @@ async function startBotForUser(rawUserId, options = {}) {
                         ?.statusCode;
                     const shouldReconnect = statusCode !== baileys_1.DisconnectReason.loggedOut;
                     const attempts = reconnectAttempts.get(userId) || 0;
-                    console.log(`[${userId}] Connection closed (status: ${statusCode}). Attempt ${attempts + 1}/${MAX_RECONNECT_ATTEMPTS}. Reconnecting: ${shouldReconnect}`);
+                    emitLog(userId, "warn", `🔌 Connection closed (status: ${statusCode}). Attempt ${attempts + 1}/${MAX_RECONNECT_ATTEMPTS}. Reconnecting: ${shouldReconnect}`);
                     exports.activeSockets.delete(userId);
                     exports.sniperReady.set(userId, false);
                     if (shouldReconnect && attempts < MAX_RECONNECT_ATTEMPTS) {
                         if (statusCode === baileys_1.DisconnectReason.restartRequired) {
-                            console.log(`[${userId}] Restart required. Reconnecting instantly...`);
+                            emitLog(userId, "warn", `🔄 Restart required. Reconnecting instantly...`);
                             startBotForUser(userId).catch(console.error);
                         }
                         else {
                             reconnectAttempts.set(userId, attempts + 1);
                             const delay = Math.pow(2, attempts + 1) * 1000;
-                            console.log(`[${userId}] Waiting ${delay / 1000}s before reconnecting...`);
+                            emitLog(userId, "warn", `🔄 Waiting ${delay / 1000}s before reconnecting... (attempt ${attempts + 1}/${MAX_RECONNECT_ATTEMPTS})`);
                             setTimeout(() => {
                                 startBotForUser(userId).catch(console.error);
                             }, delay);
                         }
                     }
                     else if (!shouldReconnect) {
-                        console.log(`[${userId}] User logged out. Cleaning up session.`);
+                        emitLog(userId, "error", `🔴 SESSION LOGGED OUT — please rescan QR to reconnect.`);
                         database_1.default.run("UPDATE users SET session_status = ? WHERE id = ?", [
                             "disconnected",
                             userId,
@@ -266,7 +369,7 @@ async function startBotForUser(rawUserId, options = {}) {
                         }
                     }
                     else {
-                        console.error(`[${userId}] Max reconnect attempts reached. Stopping.`);
+                        emitLog(userId, "error", `🔴 Max reconnect attempts reached. Session halted — please reconnect manually.`);
                         reconnectAttempts.delete(userId);
                         database_1.default.run("UPDATE users SET session_status = ? WHERE id = ?", [
                             "error",
@@ -297,11 +400,7 @@ async function startBotForUser(rawUserId, options = {}) {
                             return;
                         }
                         // Cache config in memory for hot path routing
-                        activeConfigs.set(userId, {
-                            target_group_id: user.target_group_id,
-                            delay_tier: user.delay_tier,
-                            name: user.name,
-                        });
+                        activeConfigs.set(userId, toActiveConfig(user));
                         emitLog(userId, "info", `🔄 Warming up for target group...`);
                         const warmedUp = await warmupGroupSession(sock, userId, user.target_group_id);
                         exports.sniperReady.set(userId, warmedUp);
@@ -338,11 +437,7 @@ function refreshSniperReadiness(userId) {
             return;
         }
         // Update memory cache
-        activeConfigs.set(userId, {
-            target_group_id: user.target_group_id,
-            delay_tier: user.delay_tier,
-            name: user.name,
-        });
+        activeConfigs.set(userId, toActiveConfig(user));
         exports.sniperReady.set(userId, false);
         emitLog(userId, "info", `🔄 Re-warming for ${user.target_group_id}...`);
         const warmedUp = await warmupGroupSession(sock, userId, user.target_group_id);
@@ -355,6 +450,23 @@ function refreshSniperReadiness(userId) {
         }
     });
 }
+// Scheduler: re-warm sessions shortly before the window on active days so
+// device lists/sessions are fresh when the group unlocks.
+setInterval(() => {
+    const now = lagosNow();
+    if (now.totalMins < WINDOW_START - PREWARM_LEAD_MINS ||
+        now.totalMins > WINDOW_START)
+        return;
+    for (const [userId, cfg] of activeConfigs) {
+        const sock = exports.activeSockets.get(userId);
+        if (!sock || !cfg.active_days.has(now.day))
+            continue;
+        if (Date.now() - (lastWarmAt.get(userId) || 0) < PREWARM_EVERY_MS)
+            continue;
+        lastWarmAt.set(userId, Date.now());
+        warmupGroupSession(sock, userId, cfg.target_group_id, 2).catch(() => { });
+    }
+}, 30_000).unref();
 function getSocket(userId) {
     return exports.activeSockets.get(userId);
 }

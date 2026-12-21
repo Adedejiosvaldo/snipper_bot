@@ -31,6 +31,53 @@ interface Group {
   name: string;
 }
 
+const DAYS = [
+  { n: 1, label: "Mon" },
+  { n: 2, label: "Tue" },
+  { n: 3, label: "Wed" },
+  { n: 4, label: "Thu" },
+  { n: 5, label: "Fri" },
+  { n: 6, label: "Sat" },
+  { n: 0, label: "Sun" },
+];
+
+const parseDays = (raw?: string) =>
+  (raw ?? "1,2,3,4,5")
+    .split(",")
+    .filter(Boolean)
+    .map(Number);
+
+// Next 3:58 PM WAT (UTC+1, no DST) on an active day
+function getNextFire(nowMs: number, days: number[]) {
+  if (!days.length) return null;
+  const lagos = new Date(nowMs + 3600_000);
+  for (let i = 0; i < 8; i++) {
+    const d = new Date(
+      Date.UTC(lagos.getUTCFullYear(), lagos.getUTCMonth(), lagos.getUTCDate() + i, 15, 58),
+    );
+    const endMs = d.getTime() + 7 * 60_000;
+    if (!days.includes(d.getUTCDay()) || endMs <= lagos.getTime()) continue;
+    const diff = d.getTime() - lagos.getTime();
+    if (diff <= 0) return { countdown: "Window open", label: "Today" };
+    const s = Math.floor(diff / 1000);
+    const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), sec = s % 60;
+    const countdown = h >= 24 ? `${Math.floor(h / 24)}d ${h % 24}h ${m}m` : `${h}h ${String(m).padStart(2, "0")}m ${String(sec).padStart(2, "0")}s`;
+    const label = i === 0 ? "Today" : i === 1 ? "Tomorrow" : DAYS.find((x) => x.n === d.getUTCDay())!.label;
+    return { countdown, label };
+  }
+  return null;
+}
+
+const FIRE_MARKS = ["🚀", "⚡", "🎯"];
+function isFire(l: { level: string; message: string }) {
+  return l.level === "info" && FIRE_MARKS.some((m) => l.message.includes(m));
+}
+// Backend prefixes "[HH:MM:SS] " — split it into its own column
+function splitLog(l: { message: string }) {
+  const m = l.message.match(/^\[(\d{2}:\d{2}:\d{2})\]\s*([\s\S]*)$/);
+  return m ? { time: m[1], text: m[2] } : { time: "", text: l.message };
+}
+
 interface LogEntry {
   level: "info" | "warn" | "error";
   message: string;
@@ -62,10 +109,41 @@ export default function Dashboard() {
     "idle" | "saving" | "success"
   >("idle");
   const [isArmed, setIsArmed] = useState(false);
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const t = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(t);
+  }, []);
+  const [activeDays, setActiveDays] = useState<number[]>([1, 2, 3, 4, 5]);
+  const nextFire = getNextFire(now, activeDays);
 
   // Console State
   const [logs, setLogs] = useState<LogEntry[]>([]);
-  const logsEndRef = useRef<HTMLDivElement>(null);
+  const logBoxRef = useRef<HTMLDivElement>(null);
+  const [stickToBottom, setStickToBottom] = useState(true);
+  const [logFilter, setLogFilter] = useState<"all" | "fires" | "warn" | "error">("all");
+  const [copied, setCopied] = useState(false);
+  const visibleLogs = logs.filter((l) =>
+    logFilter === "all" ? true : logFilter === "fires" ? isFire(l) : l.level === logFilter,
+  );
+  const counts = {
+    warn: logs.filter((l) => l.level === "warn").length,
+    error: logs.filter((l) => l.level === "error").length,
+  };
+  const lastFireLog = [...logs].reverse().find((l) => l.message.includes("🚀"));
+  const lastFire = lastFireLog?.message.match(/(\d+)ms after unlock/)?.[1]
+    ? `${lastFireLog!.message.match(/(\d+)ms after unlock/)![1]}ms`
+    : lastFireLog ? splitLog(lastFireLog).time : null;
+  const onLogScroll = () => {
+    const el = logBoxRef.current;
+    if (!el) return;
+    setStickToBottom(el.scrollHeight - el.scrollTop - el.clientHeight < 40);
+  };
+  const copyLogs = async () => {
+    await navigator.clipboard.writeText(visibleLogs.map((l) => l.message).join("\n"));
+    setCopied(true);
+    setTimeout(() => setCopied(false), 1500);
+  };
   const logsLoadedAt = useRef(0);
 
   const fetchLogs = async (uid: string) => {
@@ -122,6 +200,7 @@ export default function Dashboard() {
       setDelayTier(
         userConfig.delay_tier !== undefined ? userConfig.delay_tier : 0,
       );
+      setActiveDays(parseDays(userConfig.active_days));
 
       // If the node is connected, lock the UI state as Armed
       if (userConfig.session_status === "connected") {
@@ -131,6 +210,7 @@ export default function Dashboard() {
       setNameToDrop("");
       setSelectedGroup("");
       setDelayTier(0);
+      setActiveDays([1, 2, 3, 4, 5]);
       setIsArmed(false);
     }
   }, [activeUserId, savedUsers]);
@@ -172,7 +252,8 @@ export default function Dashboard() {
   }, [socket, activeUserId]);
 
   useEffect(() => {
-    logsEndRef.current?.scrollIntoView({ behavior: "smooth" });
+    if (stickToBottom && logBoxRef.current)
+      logBoxRef.current.scrollTop = logBoxRef.current.scrollHeight;
   }, [logs]);
 
   const handleLogout = async () => {
@@ -251,6 +332,10 @@ export default function Dashboard() {
   };
 
   const saveConfiguration = async () => {
+    if (activeDays.length === 0) {
+      setErrorMsg("Select at least one active day.");
+      return;
+    }
     if (!selectedGroup || !nameToDrop) {
       setErrorMsg("Please select a group and provide a name to drop.");
       return;
@@ -264,8 +349,8 @@ export default function Dashboard() {
           id: activeUserId,
           name: nameToDrop,
           target_group_id: selectedGroup,
-          delay_tier:
-            typeof delayTier === "string" ? parseInt(delayTier, 10) : delayTier,
+          delay_tier: 0,
+          active_days: activeDays,
         }),
       });
       const data = await res.json();
@@ -314,14 +399,14 @@ export default function Dashboard() {
               <Crosshair className="w-5 h-5 text-green-500" />
             </div>
             <span className="font-semibold text-white tracking-tight">
-              SniperConsole OS
+              WhatsApp Sniper
             </span>
           </div>
           <button
             onClick={handleLogout}
             className="text-zinc-400 hover:text-white transition-colors flex items-center gap-2 text-sm font-medium"
           >
-            <LogOut className="w-4 h-4" /> Disconnect
+            <LogOut className="w-4 h-4" /> Log out
           </button>
         </div>
       </nav>
@@ -371,20 +456,20 @@ export default function Dashboard() {
                       placeholder="Phone Number / ID"
                       value={userId}
                       onChange={(e) => setUserId(e.target.value)}
-                      className="w-full bg-[#09090b] border border-white/10 rounded-xl px-4 py-3 text-sm focus:outline-none focus:border-green-500/50 focus:ring-1 focus:ring-green-500/50 transition-all placeholder:text-zinc-600"
+                      className="w-full bg-[#09090b] border border-white/10 rounded-xl px-4 py-3 text-sm focus:outline-none focus:border-green-500/50 focus:ring-1 focus:ring-green-500/50 transition-[border-color,box-shadow] placeholder:text-zinc-600"
                     />
                   </div>
 
                   <div className="flex bg-[#09090b] rounded-lg p-1 border border-white/5">
                     <button
                       onClick={() => setUsePairingCode(false)}
-                      className={`flex-1 text-xs font-medium py-2 rounded-md transition-all ${!usePairingCode ? "bg-zinc-800 text-white shadow" : "text-zinc-500 hover:text-zinc-300"}`}
+                      className={`flex-1 text-xs font-medium py-2 rounded-md transition-[background-color,color] duration-150 ${!usePairingCode ? "bg-zinc-800 text-white shadow" : "text-zinc-500 hover:text-zinc-300"}`}
                     >
                       QR Code
                     </button>
                     <button
                       onClick={() => setUsePairingCode(true)}
-                      className={`flex-1 text-xs font-medium py-2 rounded-md transition-all ${usePairingCode ? "bg-zinc-800 text-white shadow" : "text-zinc-500 hover:text-zinc-300"}`}
+                      className={`flex-1 text-xs font-medium py-2 rounded-md transition-[background-color,color] duration-150 ${usePairingCode ? "bg-zinc-800 text-white shadow" : "text-zinc-500 hover:text-zinc-300"}`}
                     >
                       Pairing Code
                     </button>
@@ -392,7 +477,7 @@ export default function Dashboard() {
 
                   <button
                     onClick={() => startSession()}
-                    className="w-full bg-white text-black hover:bg-zinc-200 font-medium py-2.5 px-4 rounded-xl transition-all flex justify-center items-center gap-2 text-sm"
+                    className="w-full bg-white text-black hover:bg-zinc-200 font-medium py-2.5 px-4 rounded-xl transition-[background-color,scale] duration-150 ease-out active:scale-[0.96] flex justify-center items-center gap-2 text-sm"
                   >
                     {usePairingCode ? (
                       <>
@@ -408,7 +493,7 @@ export default function Dashboard() {
               ) : status === "loading" ? (
                 <div className="py-12 flex flex-col items-center justify-center text-zinc-400 gap-3">
                   <Loader2 className="w-6 h-6 animate-spin text-green-500" />
-                  <span className="text-sm">Negotiating Handshake...</span>
+                  <span className="text-sm">Connecting...</span>
                 </div>
               ) : status === "qr" ? (
                 <div className="flex flex-col items-center animate-in fade-in">
@@ -441,7 +526,7 @@ export default function Dashboard() {
                     onClick={() => setStatus("idle")}
                     className="text-xs text-zinc-600 hover:text-white transition-colors mt-6"
                   >
-                    Cancel Handshake
+                    Cancel
                   </button>
                 </div>
               ) : (
@@ -450,7 +535,7 @@ export default function Dashboard() {
                     <CheckCircle2 className="w-8 h-8 text-green-500" />
                   </div>
                   <p className="font-medium text-white mb-1">
-                    Secure Tunnel Established
+                    WhatsApp connected
                   </p>
                   <p className="text-xs text-zinc-500 font-mono">
                     {activeUserId}
@@ -463,23 +548,23 @@ export default function Dashboard() {
             <div className="bg-[#18181b] border border-white/5 rounded-2xl p-6 shadow-xl flex flex-col min-h-[300px]">
               <div className="flex items-center justify-between mb-4">
                 <h2 className="text-sm font-semibold text-white uppercase tracking-wider flex items-center gap-2">
-                  <Activity className="w-4 h-4 text-zinc-400" /> Fleet Overview
+                  <Activity className="w-4 h-4 text-zinc-400" /> Accounts
                 </h2>
                 <span className="bg-[#09090b] border border-white/10 text-xs px-2 py-0.5 rounded text-zinc-400">
-                  {savedUsers.length} Nodes
+                  {savedUsers.length}
                 </span>
               </div>
 
               <div className="flex-1 overflow-y-auto space-y-2 pr-2 custom-scrollbar -mx-2 px-2">
                 {savedUsers.length === 0 ? (
                   <p className="text-xs text-zinc-500 text-center py-8">
-                    No active configurations found
+                    No accounts yet
                   </p>
                 ) : (
                   savedUsers.map((u) => (
                     <div
                       key={u.id}
-                      className={`group relative bg-[#09090b] border rounded-xl p-3 transition-all ${activeUserId === u.id ? "border-green-500/30 shadow-[0_0_15px_rgba(34,197,94,0.1)]" : "border-white/5 hover:border-white/20"}`}
+                      className={`group relative bg-[#09090b] border rounded-xl p-3 transition-[border-color,box-shadow] duration-150 ${activeUserId === u.id ? "border-green-500/30 shadow-[0_0_15px_rgba(34,197,94,0.1)]" : "border-white/5 hover:border-white/20"}`}
                     >
                       <div
                         className="flex justify-between items-start mb-2 cursor-pointer"
@@ -515,8 +600,7 @@ export default function Dashboard() {
                               onClick={() => testFire(u.id, u.target_group_id)}
                               className="flex-1 bg-white/5 hover:bg-white/10 text-xs text-zinc-300 py-1.5 rounded transition-colors flex items-center justify-center gap-1.5"
                             >
-                              <Zap className="w-3 h-3 text-yellow-400" /> Test
-                              Ping
+                              <Zap className="w-3 h-3 text-yellow-400" /> Test send
                             </button>
                             <button
                               onClick={(e) => {
@@ -543,15 +627,14 @@ export default function Dashboard() {
               className={`bg-[#18181b] border border-white/5 rounded-2xl p-6 shadow-xl transition-opacity duration-300 ${status !== "connected" ? "opacity-50 pointer-events-none" : ""}`}
             >
               <h2 className="text-sm font-semibold text-white uppercase tracking-wider flex items-center gap-2 mb-6">
-                <Crosshair className="w-4 h-4 text-zinc-400" /> Target
-                Parameters
+                <Crosshair className="w-4 h-4 text-zinc-400" /> Sniper Setup
               </h2>
 
               <div className="grid md:grid-cols-2 gap-6">
                 <div className="space-y-4">
                   <div>
                     <label className="block text-[11px] font-medium uppercase tracking-wider text-zinc-500 mb-2">
-                      Payload (Text to Send)
+                      Message to send
                     </label>
                     <input
                       type="text"
@@ -564,7 +647,7 @@ export default function Dashboard() {
                   </div>
                   <div>
                     <label className="block text-[11px] font-medium uppercase tracking-wider text-zinc-500 mb-2">
-                      Target Vector (Group)
+                      Group
                     </label>
                     <select
                       value={selectedGroup}
@@ -573,7 +656,7 @@ export default function Dashboard() {
                       className="w-full bg-[#09090b] border border-white/5 rounded-xl px-4 py-2.5 text-sm focus:outline-none focus:border-green-500/50 transition-colors text-zinc-300 disabled:opacity-50 disabled:cursor-not-allowed"
                     >
                       <option value="" disabled>
-                        -- Select Drop Zone --
+                        Select a group
                       </option>
                       {groups.length === 0 && (
                         <option disabled>Loading groups...</option>
@@ -585,132 +668,184 @@ export default function Dashboard() {
                       ))}
                     </select>
                   </div>
+                  <fieldset disabled={isArmed}>
+                    <legend className="block text-[11px] font-medium uppercase tracking-wider text-zinc-500 mb-2">
+                      Active Days
+                    </legend>
+                    <div className="grid grid-cols-7 gap-1.5">
+                      {DAYS.map(({ n, label }) => {
+                        const on = activeDays.includes(n);
+                        return (
+                          <button
+                            key={n}
+                            type="button"
+                            aria-pressed={on}
+                            onClick={() =>
+                              setActiveDays((prev) =>
+                                on ? prev.filter((d) => d !== n) : [...prev, n],
+                              )
+                            }
+                            className={`py-2 rounded-lg text-xs font-medium border transition-[background-color,color,border-color,scale] duration-150 ease-out enabled:active:scale-[0.96] disabled:opacity-50 disabled:cursor-not-allowed ${on ? "bg-green-500/15 text-green-400 border-green-500/30" : "bg-[#09090b] text-zinc-500 border-white/5 hover:text-zinc-300"}`}
+                          >
+                            {label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                    <p className="text-[10px] text-zinc-600 mt-2">
+                      Fires 3:58–4:05 PM WAT on selected days.
+                    </p>
+                  </fieldset>
                 </div>
 
                 <div className="space-y-4 flex flex-col">
-                  <div className="flex-1">
-                    <div className="flex justify-between items-center mb-2">
-                      <label className="block text-[11px] font-medium uppercase tracking-wider text-zinc-500">
-                        Latency Injection (ms)
-                      </label>
-                      <span className="text-xs font-mono text-green-400">
-                        {delayTier} ms
-                      </span>
-                    </div>
-                    <input
-                      type="range"
-                      min="0"
-                      max="2000"
-                      step="50"
-                      value={delayTier}
-                      onChange={(e) => setDelayTier(Number(e.target.value))}
-                      disabled={isArmed}
-                      className="w-full h-1 bg-zinc-800 rounded-lg appearance-none cursor-pointer accent-green-500 disabled:opacity-50 disabled:cursor-not-allowed"
-                    />
-
-                    <div className="flex justify-between mt-2 text-[10px] text-zinc-600 font-mono">
-                      <span>0ms (T0)</span>
-                      <span>1000ms</span>
-                      <span>2000ms</span>
-                    </div>
-
-                    <div className="mt-4">
-                      <p className="text-[11px] text-zinc-500 leading-tight">
-                        <strong className="text-zinc-300">
-                          Strategy Engine:
-                        </strong>{" "}
-                        0ms for instant acquisition. Stagger subsequent nodes by
-                        200-300ms to bypass flood-control heuristics.
+                  <div className="flex-1 rounded-xl bg-[#09090b] border border-white/5 p-5 flex flex-col justify-center">
+                    <p className="text-[11px] font-medium uppercase tracking-wider text-zinc-500 mb-2 flex items-center gap-1.5">
+                      <Clock className="w-3.5 h-3.5" /> Next fire window
+                    </p>
+                    {nextFire ? (
+                      <>
+                        <p className="text-2xl font-semibold text-white tabular-nums">
+                          {nextFire.countdown}
+                        </p>
+                        <p className="text-xs text-zinc-500 mt-1">
+                          {nextFire.label} · 3:58 PM WAT
+                        </p>
+                      </>
+                    ) : (
+                      <p className="text-sm text-zinc-500">
+                        No active days selected
                       </p>
-                    </div>
+                    )}
+                    <p
+                      className={`mt-4 text-xs font-medium flex items-center gap-1.5 ${isArmed ? "text-green-400" : "text-zinc-500"}`}
+                    >
+                      <span
+                        className={`w-1.5 h-1.5 rounded-full ${isArmed ? "bg-green-500" : "bg-zinc-600"}`}
+                      />
+                      {isArmed ? "Armed — sends instantly on unlock" : "Not armed — save to arm"}
+                    </p>
                   </div>
 
                   {isArmed ? (
                     <button
                       onClick={() => setIsArmed(false)}
-                      className="w-full py-2.5 px-4 rounded-xl text-sm font-medium transition-all flex items-center justify-center gap-2 bg-zinc-800 hover:bg-zinc-700 text-white border border-white/10"
+                      className="w-full py-2.5 px-4 rounded-xl text-sm font-medium transition-[background-color,color,scale] duration-150 ease-out enabled:active:scale-[0.96] flex items-center justify-center gap-2 bg-zinc-800 hover:bg-zinc-700 text-white border border-white/10"
                     >
-                      Edit Parameters
+                      Edit
                     </button>
                   ) : (
                     <button
                       onClick={saveConfiguration}
                       disabled={savingStatus !== "idle"}
-                      className={`w-full py-2.5 px-4 rounded-xl text-sm font-medium transition-all flex items-center justify-center gap-2
+                      className={`w-full py-2.5 px-4 rounded-xl text-sm font-medium transition-[background-color,color,scale] duration-150 ease-out enabled:active:scale-[0.96] flex items-center justify-center gap-2
                           ${savingStatus === "success" ? "bg-green-500/20 text-green-400 border border-green-500/20" : "bg-white text-black hover:bg-zinc-200"}`}
                     >
                       {savingStatus === "idle" && (
                         <>
-                          <Save className="w-4 h-4" /> Arm Node Configurations
+                          <Save className="w-4 h-4" /> Save & Arm
                         </>
                       )}
                       {savingStatus === "saving" && (
                         <>
                           <Loader2 className="w-4 h-4 animate-spin" />{" "}
-                          Compiling...
+                          Saving...
                         </>
                       )}
-                      {savingStatus === "success" && "Node Armed Successfully"}
+                      {savingStatus === "success" && "Armed"}
                     </button>
                   )}
                 </div>
               </div>
             </div>
 
-            {/* Widget 4: Live Firing Console */}
-            <div className="bg-[#18181b] border border-white/5 rounded-2xl overflow-hidden shadow-xl flex-1 flex flex-col min-h-[300px]">
-              <div className="bg-[#09090b] px-4 py-3 border-b border-white/5 flex items-center justify-between">
+            {/* Widget 4: Activity Log */}
+            <div className="bg-[#18181b] border border-white/5 rounded-2xl overflow-hidden shadow-xl flex-1 flex flex-col min-h-[360px]">
+              <div className="bg-[#09090b] px-4 py-2.5 border-b border-white/5 flex items-center justify-between gap-3 flex-wrap">
                 <div className="flex items-center gap-2">
                   <Terminal className="w-4 h-4 text-zinc-500" />
-                  <span className="text-xs font-mono text-zinc-400">
-                    node_{activeUserId || "offline"}.log
-                  </span>
-                </div>
-                <div className="flex items-center gap-3">
-                  {logs.length > 0 && (
-                    <span className="text-[10px] text-zinc-600 font-mono">
-                      {logs.length} lines
+                  <span className="text-xs font-medium text-zinc-300">Activity</span>
+                  {lastFire && (
+                    <span className="text-[10px] font-mono text-green-400 bg-green-500/10 border border-green-500/20 rounded px-1.5 py-0.5">
+                      last fire {lastFire}
                     </span>
                   )}
-                  {logs.length > 0 && (
+                </div>
+                <div className="flex items-center gap-1">
+                  {(["all", "fires", "warn", "error"] as const).map((f) => (
                     <button
-                      onClick={() => setLogs([])}
-                      className="text-zinc-600 hover:text-zinc-400 transition-colors"
-                      title="Clear logs"
+                      key={f}
+                      onClick={() => setLogFilter(f)}
+                      aria-pressed={logFilter === f}
+                      className={`text-[11px] px-2 py-1 rounded-md transition-[background-color,color] duration-150 ${logFilter === f ? "bg-zinc-800 text-white" : "text-zinc-500 hover:text-zinc-300"}`}
                     >
-                      <Trash2 className="w-3.5 h-3.5" />
+                      {f === "all" ? "All" : f === "fires" ? "Fires" : f === "warn" ? `Warnings${counts.warn ? ` ${counts.warn}` : ""}` : `Errors${counts.error ? ` ${counts.error}` : ""}`}
                     </button>
-                  )}
-                  <div className="flex items-center gap-1.5 opacity-50">
-                    <span className="w-2.5 h-2.5 rounded-full bg-red-500"></span>
-                    <span className="w-2.5 h-2.5 rounded-full bg-yellow-500"></span>
-                    <span className="w-2.5 h-2.5 rounded-full bg-green-500"></span>
-                  </div>
+                  ))}
+                  <span className="w-px h-4 bg-white/10 mx-1" />
+                  <button
+                    onClick={copyLogs}
+                    disabled={!logs.length}
+                    className="text-[11px] px-2 py-1 rounded-md text-zinc-500 hover:text-zinc-300 disabled:opacity-40 transition-colors duration-150"
+                  >
+                    {copied ? "Copied" : "Copy"}
+                  </button>
+                  <button
+                    onClick={() => setLogs([])}
+                    disabled={!logs.length}
+                    className="text-zinc-600 hover:text-zinc-400 disabled:opacity-40 p-1 transition-colors duration-150"
+                    title="Clear view (logs stay saved)"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
                 </div>
               </div>
 
-              <div className="flex-1 bg-[#09090b]/50 p-4 font-mono text-[11px] leading-relaxed overflow-y-auto custom-scrollbar">
-                {logs.length === 0 ? (
-                  <p className="text-zinc-600 text-center py-10 italic">
-                    Awaiting telemetry stream...
-                  </p>
-                ) : (
-                  <div className="space-y-1">
-                    {logs.map((log, i) => (
-                      <div
-                        key={i}
-                        className={`
-                        ${log.level === "error" ? "text-red-400" : ""}
-                        ${log.level === "warn" ? "text-yellow-400" : ""}
-                        ${log.level === "info" && (log.message.includes("🚀") || log.message.includes("🎯") || log.message.includes("⚡") || log.message.includes("✅")) ? "text-green-400 font-bold" : ""}
-                        ${log.level === "info" && !(log.message.includes("🚀") || log.message.includes("🎯") || log.message.includes("⚡") || log.message.includes("✅")) ? "text-zinc-300" : ""}
-                      `}
-                      >
-                        {log.message}
-                      </div>
-                    ))}
-                    <div ref={logsEndRef} />
-                  </div>
+              <div className="relative flex-1 min-h-0">
+                <div
+                  ref={logBoxRef}
+                  onScroll={onLogScroll}
+                  className="absolute inset-0 bg-[#09090b]/50 py-2 font-mono text-[11.5px] leading-relaxed overflow-y-auto overscroll-contain custom-scrollbar"
+                >
+                  {visibleLogs.length === 0 ? (
+                    <p className="text-zinc-600 text-center py-10">
+                      {logs.length ? "Nothing matches this filter" : "No activity yet"}
+                    </p>
+                  ) : (
+                    visibleLogs.map((log, i) => {
+                      const { time, text } = splitLog(log);
+                      const fire = isFire(log);
+                      return (
+                        <div
+                          key={i}
+                          className={`grid grid-cols-[64px_44px_1fr] gap-2 px-4 py-0.5 hover:bg-white/[0.03] ${fire ? "bg-green-500/[0.06]" : ""} ${log.level === "error" ? "bg-red-500/[0.05]" : ""}`}
+                        >
+                          <span className="text-zinc-600 tabular-nums">{time}</span>
+                          <span
+                            className={`text-[10px] font-semibold uppercase self-center ${log.level === "error" ? "text-red-400" : log.level === "warn" ? "text-yellow-500" : fire ? "text-green-400" : "text-zinc-600"}`}
+                          >
+                            {log.level === "error" ? "ERR" : log.level === "warn" ? "WARN" : fire ? "FIRE" : "INFO"}
+                          </span>
+                          <span
+                            className={`break-words ${log.level === "error" ? "text-red-300" : log.level === "warn" ? "text-yellow-200/90" : fire ? "text-green-300 font-semibold" : "text-zinc-300"}`}
+                          >
+                            {text}
+                          </span>
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+                {!stickToBottom && visibleLogs.length > 0 && (
+                  <button
+                    onClick={() => {
+                      setStickToBottom(true);
+                      logBoxRef.current?.scrollTo({ top: logBoxRef.current.scrollHeight });
+                    }}
+                    className="absolute bottom-3 right-4 text-[11px] bg-zinc-800 hover:bg-zinc-700 text-white px-3 py-1.5 rounded-full shadow-lg transition-[background-color,scale] duration-150 ease-out active:scale-[0.96]"
+                  >
+                    ↓ Jump to latest
+                  </button>
                 )}
               </div>
             </div>

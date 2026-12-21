@@ -11,6 +11,7 @@ import {
   refreshSniperReadiness,
   activeSockets,
   sniperReady,
+  parseActiveDays,
 } from "./bot";
 import fs from "fs";
 
@@ -43,15 +44,22 @@ db.all("SELECT * FROM users", [], (err, rows: any[]) => {
 // API Routes
 app.post("/api/users", (req: Request, res: Response) => {
   const { id, name, target_group_id, delay_tier = 0 } = req.body;
+  const days = Array.isArray(req.body.active_days)
+    ? req.body.active_days
+    : [1, 2, 3, 4, 5];
+  const active_days = [...parseActiveDays(days.join(","))]
+    .sort()
+    .join(",");
   const sessionStatus = getSocket(id) ? "connected" : "disconnected";
   db.run(
-    `INSERT INTO users (id, name, target_group_id, delay_tier, session_status)
-         VALUES (?, ?, ?, ?, ?)
+    `INSERT INTO users (id, name, target_group_id, delay_tier, session_status, active_days)
+         VALUES (?, ?, ?, ?, ?, ?)
          ON CONFLICT(id) DO UPDATE SET
          name=excluded.name,
          target_group_id=excluded.target_group_id,
-         delay_tier=excluded.delay_tier`,
-    [id, name, target_group_id, delay_tier, sessionStatus],
+         delay_tier=excluded.delay_tier,
+         active_days=excluded.active_days`,
+    [id, name, target_group_id, delay_tier, sessionStatus, active_days],
     function (err) {
       if (err) {
         return res.status(500).json({ error: err.message });
@@ -61,7 +69,7 @@ app.post("/api/users", (req: Request, res: Response) => {
 
       res.json({
         success: true,
-        user: { id, name, target_group_id, delay_tier },
+        user: { id, name, target_group_id, delay_tier, active_days },
       });
     },
   );

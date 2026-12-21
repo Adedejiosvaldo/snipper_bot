@@ -36,19 +36,27 @@ database_1.default.all("SELECT * FROM users", [], (err, rows) => {
 // API Routes
 app.post("/api/users", (req, res) => {
     const { id, name, target_group_id, delay_tier = 0 } = req.body;
-    database_1.default.run(`INSERT INTO users (id, name, target_group_id, delay_tier)
-         VALUES (?, ?, ?, ?)
+    const days = Array.isArray(req.body.active_days)
+        ? req.body.active_days
+        : [1, 2, 3, 4, 5];
+    const active_days = [...(0, bot_1.parseActiveDays)(days.join(","))]
+        .sort()
+        .join(",");
+    const sessionStatus = (0, bot_1.getSocket)(id) ? "connected" : "disconnected";
+    database_1.default.run(`INSERT INTO users (id, name, target_group_id, delay_tier, session_status, active_days)
+         VALUES (?, ?, ?, ?, ?, ?)
          ON CONFLICT(id) DO UPDATE SET
          name=excluded.name,
          target_group_id=excluded.target_group_id,
-         delay_tier=excluded.delay_tier`, [id, name, target_group_id, delay_tier], function (err) {
+         delay_tier=excluded.delay_tier,
+         active_days=excluded.active_days`, [id, name, target_group_id, delay_tier, sessionStatus, active_days], function (err) {
         if (err) {
             return res.status(500).json({ error: err.message });
         }
         (0, bot_1.refreshSniperReadiness)(id);
         res.json({
             success: true,
-            user: { id, name, target_group_id, delay_tier },
+            user: { id, name, target_group_id, delay_tier, active_days },
         });
     });
 });
@@ -77,6 +85,7 @@ app.delete("/api/session/:userId", async (req, res) => {
         if (err)
             console.error("DB wait Error:", err);
     });
+    database_1.default.run("DELETE FROM user_logs WHERE user_id = ?", [userId]);
     // 2. Logout socket if active
     const sock = (0, bot_1.getSocket)(userId);
     if (sock) {
@@ -115,6 +124,15 @@ app.get("/api/groups/:userId", async (req, res) => {
     catch (e) {
         res.status(500).json({ error: e.message });
     }
+});
+app.get("/api/logs/:userId", (req, res) => {
+    const { userId } = req.params;
+    const limit = Math.min(parseInt(req.query.limit) || 200, 500);
+    database_1.default.all("SELECT level, message, created_at FROM user_logs WHERE user_id = ? ORDER BY id DESC LIMIT ?", [userId, limit], (err, rows) => {
+        if (err)
+            return res.status(500).json({ error: err.message });
+        res.json({ logs: rows.reverse() });
+    });
 });
 app.post("/api/test-fire", async (req, res) => {
     const { userId, groupId } = req.body;

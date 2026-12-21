@@ -23,9 +23,16 @@ db.serialize(() => {
             name TEXT NOT NULL,
             target_group_id TEXT NOT NULL,
             delay_tier INTEGER DEFAULT 0,
-            session_status TEXT DEFAULT 'disconnected'
+            session_status TEXT DEFAULT 'disconnected',
+            active_days TEXT DEFAULT '1,2,3,4,5'
         )
     `);
+
+  // Migration for existing DBs (errors if column already exists — ignore)
+  db.run(
+    `ALTER TABLE users ADD COLUMN active_days TEXT DEFAULT '1,2,3,4,5'`,
+    () => {},
+  );
 
   db.run(`
         CREATE TABLE IF NOT EXISTS user_logs (
