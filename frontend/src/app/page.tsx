@@ -19,6 +19,7 @@ import {
   Clock,
 } from "lucide-react";
 import Image from "next/image";
+import GroupPicker from "./GroupPicker";
 import { useRouter } from "next/navigation";
 
 const SOCKET_SERVER_URL =
@@ -47,15 +48,26 @@ const parseDays = (raw?: string) =>
     .filter(Boolean)
     .map(Number);
 
-// Next 3:58 PM WAT (UTC+1, no DST) on an active day
-function getNextFire(nowMs: number, days: number[]) {
+const toHHMM = (m: number) =>
+  `${String(Math.floor(m / 60)).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`;
+const fromHHMM = (v: string) => {
+  const [h, m] = v.split(":").map(Number);
+  return h * 60 + m;
+};
+const fmt12 = (m: number) => {
+  const h = Math.floor(m / 60);
+  return `${((h + 11) % 12) + 1}:${String(m % 60).padStart(2, "0")} ${h < 12 ? "AM" : "PM"}`;
+};
+
+// Next window start (WAT = UTC+1, no DST) on an active day
+function getNextFire(nowMs: number, days: number[], start: number, end: number) {
   if (!days.length) return null;
   const lagos = new Date(nowMs + 3600_000);
   for (let i = 0; i < 8; i++) {
     const d = new Date(
-      Date.UTC(lagos.getUTCFullYear(), lagos.getUTCMonth(), lagos.getUTCDate() + i, 15, 58),
+      Date.UTC(lagos.getUTCFullYear(), lagos.getUTCMonth(), lagos.getUTCDate() + i, 0, start),
     );
-    const endMs = d.getTime() + 7 * 60_000;
+    const endMs = d.getTime() + (end - start) * 60_000;
     if (!days.includes(d.getUTCDay()) || endMs <= lagos.getTime()) continue;
     const diff = d.getTime() - lagos.getTime();
     if (diff <= 0) return { countdown: "Window open", label: "Today" };
@@ -109,13 +121,17 @@ export default function Dashboard() {
     "idle" | "saving" | "success"
   >("idle");
   const [isArmed, setIsArmed] = useState(false);
-  const [now, setNow] = useState(() => Date.now());
+  const [now, setNow] = useState<number | null>(null);
   useEffect(() => {
+    setNow(Date.now());
     const t = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(t);
   }, []);
   const [activeDays, setActiveDays] = useState<number[]>([1, 2, 3, 4, 5]);
-  const nextFire = getNextFire(now, activeDays);
+  const [windowStart, setWindowStart] = useState(958); // 3:58 PM
+  const [windowEnd, setWindowEnd] = useState(965); // 4:05 PM
+  const nextFire =
+    now === null ? null : getNextFire(now, activeDays, windowStart, windowEnd);
 
   // Console State
   const [logs, setLogs] = useState<LogEntry[]>([]);
@@ -201,6 +217,8 @@ export default function Dashboard() {
         userConfig.delay_tier !== undefined ? userConfig.delay_tier : 0,
       );
       setActiveDays(parseDays(userConfig.active_days));
+      setWindowStart(userConfig.window_start ?? 958);
+      setWindowEnd(userConfig.window_end ?? 965);
 
       // If the node is connected, lock the UI state as Armed
       if (userConfig.session_status === "connected") {
@@ -211,6 +229,8 @@ export default function Dashboard() {
       setSelectedGroup("");
       setDelayTier(0);
       setActiveDays([1, 2, 3, 4, 5]);
+      setWindowStart(958);
+      setWindowEnd(965);
       setIsArmed(false);
     }
   }, [activeUserId, savedUsers]);
@@ -332,6 +352,10 @@ export default function Dashboard() {
   };
 
   const saveConfiguration = async () => {
+    if (windowEnd <= windowStart) {
+      setErrorMsg("End time must be after start time.");
+      return;
+    }
     if (activeDays.length === 0) {
       setErrorMsg("Select at least one active day.");
       return;
@@ -351,6 +375,8 @@ export default function Dashboard() {
           target_group_id: selectedGroup,
           delay_tier: 0,
           active_days: activeDays,
+          window_start: windowStart,
+          window_end: windowEnd,
         }),
       });
       const data = await res.json();
@@ -649,24 +675,12 @@ export default function Dashboard() {
                     <label className="block text-[11px] font-medium uppercase tracking-wider text-zinc-500 mb-2">
                       Group
                     </label>
-                    <select
+                    <GroupPicker
+                      groups={groups}
                       value={selectedGroup}
-                      onChange={(e) => setSelectedGroup(e.target.value)}
+                      onChange={setSelectedGroup}
                       disabled={isArmed}
-                      className="w-full bg-[#09090b] border border-white/5 rounded-xl px-4 py-2.5 text-sm focus:outline-none focus:border-green-500/50 transition-colors text-zinc-300 disabled:opacity-50 disabled:cursor-not-allowed"
-                    >
-                      <option value="" disabled>
-                        Select a group
-                      </option>
-                      {groups.length === 0 && (
-                        <option disabled>Loading groups...</option>
-                      )}
-                      {groups.map((g) => (
-                        <option key={g.id} value={g.id}>
-                          {g.name}
-                        </option>
-                      ))}
-                    </select>
+                    />
                   </div>
                   <fieldset disabled={isArmed}>
                     <legend className="block text-[11px] font-medium uppercase tracking-wider text-zinc-500 mb-2">
@@ -692,8 +706,31 @@ export default function Dashboard() {
                         );
                       })}
                     </div>
-                    <p className="text-[10px] text-zinc-600 mt-2">
-                      Fires 3:58–4:05 PM WAT on selected days.
+                  </fieldset>
+                  <fieldset disabled={isArmed}>
+                    <legend className="block text-[11px] font-medium uppercase tracking-wider text-zinc-500 mb-2">
+                      Fire Window (WAT)
+                    </legend>
+                    <div className="grid grid-cols-2 gap-3">
+                      {[
+                        { label: "From", v: windowStart, set: setWindowStart },
+                        { label: "Until", v: windowEnd, set: setWindowEnd },
+                      ].map(({ label, v, set }) => (
+                        <label key={label} className="block">
+                          <span className="block text-[10px] text-zinc-600 mb-1">{label}</span>
+                          <input
+                            type="time"
+                            value={toHHMM(v)}
+                            onChange={(e) => e.target.value && set(fromHHMM(e.target.value))}
+                            className="w-full bg-[#09090b] border border-white/5 rounded-xl px-3 py-2 text-sm text-zinc-200 tabular-nums [color-scheme:dark] focus:outline-none focus:border-green-500/50 transition-[border-color] duration-150 disabled:opacity-50 disabled:cursor-not-allowed"
+                          />
+                        </label>
+                      ))}
+                    </div>
+                    <p className={`text-[10px] mt-2 ${windowEnd <= windowStart ? "text-red-400" : "text-zinc-600"}`}>
+                      {windowEnd <= windowStart
+                        ? "End time must be after start time."
+                        : `Fires when the group unlocks between ${fmt12(windowStart)} and ${fmt12(windowEnd)}.`}
                     </p>
                   </fieldset>
                 </div>
@@ -709,12 +746,12 @@ export default function Dashboard() {
                           {nextFire.countdown}
                         </p>
                         <p className="text-xs text-zinc-500 mt-1">
-                          {nextFire.label} · 3:58 PM WAT
+                          {nextFire.label} · {fmt12(windowStart)} WAT
                         </p>
                       </>
                     ) : (
                       <p className="text-sm text-zinc-500">
-                        No active days selected
+                        {now === null ? "—" : "No active days selected"}
                       </p>
                     )}
                     <p

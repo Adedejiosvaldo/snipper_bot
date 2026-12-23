@@ -15,6 +15,17 @@ import {
 } from "./bot";
 import fs from "fs";
 
+// Baileys fires some internal requests (e.g. decrypt retry receipts) without
+// awaiting them. If WhatsApp rejects one ("bad-request"), the rejection is
+// unhandled and Node would kill the process — taking the sniper offline.
+// Log and keep running instead.
+process.on("unhandledRejection", (reason: any) => {
+  console.error("⚠️ Unhandled rejection (ignored):", reason?.message || reason);
+});
+process.on("uncaughtException", (err: any) => {
+  console.error("⚠️ Uncaught exception (ignored):", err?.message || err);
+});
+
 const app = express();
 const server = http.createServer(app);
 const io = new Server(server, { cors: { origin: "*" } });
@@ -50,16 +61,27 @@ app.post("/api/users", (req: Request, res: Response) => {
   const active_days = [...parseActiveDays(days.join(","))]
     .sort()
     .join(",");
+  const toMins = (v: unknown, d: number) => {
+    const n = Number(v);
+    return Number.isInteger(n) && n >= 0 && n < 1440 ? n : d;
+  };
+  const window_start = toMins(req.body.window_start, 958);
+  const window_end = toMins(req.body.window_end, 965);
+  if (window_end <= window_start) {
+    return res.status(400).json({ error: "End time must be after start time." });
+  }
   const sessionStatus = getSocket(id) ? "connected" : "disconnected";
   db.run(
-    `INSERT INTO users (id, name, target_group_id, delay_tier, session_status, active_days)
-         VALUES (?, ?, ?, ?, ?, ?)
+    `INSERT INTO users (id, name, target_group_id, delay_tier, session_status, active_days, window_start, window_end)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(id) DO UPDATE SET
          name=excluded.name,
          target_group_id=excluded.target_group_id,
          delay_tier=excluded.delay_tier,
-         active_days=excluded.active_days`,
-    [id, name, target_group_id, delay_tier, sessionStatus, active_days],
+         active_days=excluded.active_days,
+         window_start=excluded.window_start,
+         window_end=excluded.window_end`,
+    [id, name, target_group_id, delay_tier, sessionStatus, active_days, window_start, window_end],
     function (err) {
       if (err) {
         return res.status(500).json({ error: err.message });
@@ -69,7 +91,7 @@ app.post("/api/users", (req: Request, res: Response) => {
 
       res.json({
         success: true,
-        user: { id, name, target_group_id, delay_tier, active_days },
+        user: { id, name, target_group_id, delay_tier, active_days, window_start, window_end },
       });
     },
   );

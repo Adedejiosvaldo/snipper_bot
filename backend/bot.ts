@@ -31,10 +31,18 @@ interface ActiveConfig {
   delay_tier: number;
   name: string;
   active_days: Set<number>; // 0=Sun ... 6=Sat
+  window_start: number; // minutes since midnight WAT
+  window_end: number;
 }
 const activeConfigs = new Map<string, ActiveConfig>();
 const lastWarmAt = new Map<string, number>();
 const DAY_NAMES = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+
+export function fmtMins(m: number) {
+  const h = Math.floor(m / 60), mm = m % 60;
+  const h12 = ((h + 11) % 12) + 1;
+  return `${h12}:${String(mm).padStart(2, "0")} ${h < 12 ? "AM" : "PM"}`;
+}
 
 export function parseActiveDays(raw: unknown): Set<number> {
   const str = typeof raw === "string" && raw.length ? raw : "1,2,3,4,5";
@@ -52,6 +60,8 @@ function toActiveConfig(user: any): ActiveConfig {
     delay_tier: user.delay_tier,
     name: user.name,
     active_days: parseActiveDays(user.active_days),
+    window_start: Number.isInteger(user.window_start) ? user.window_start : WINDOW_START,
+    window_end: Number.isInteger(user.window_end) ? user.window_end : WINDOW_END,
   };
 }
 
@@ -251,11 +261,11 @@ function tryFire(sock: WASocket, userId: string, source: string) {
     );
     return;
   }
-  if (now.totalMins < WINDOW_START || now.totalMins > WINDOW_END) {
+  if (now.totalMins < cfg.window_start || now.totalMins > cfg.window_end) {
     emitLog(
       userId,
       "warn",
-      `⏰ Outside sniper window (${now.hours}:${String(now.minutes).padStart(2, "0")}). Window: 3:58 PM - 4:05 PM.`,
+      `⏰ Outside sniper window (${fmtMins(now.totalMins)}). Window: ${fmtMins(cfg.window_start)} - ${fmtMins(cfg.window_end)} WAT.`,
     );
     return;
   }
@@ -581,12 +591,12 @@ export function refreshSniperReadiness(userId: string): void {
 // device lists/sessions are fresh when the group unlocks.
 setInterval(() => {
   const now = lagosNow();
-  if (
-    now.totalMins < WINDOW_START - PREWARM_LEAD_MINS ||
-    now.totalMins > WINDOW_START
-  )
-    return;
   for (const [userId, cfg] of activeConfigs) {
+    if (
+      now.totalMins < cfg.window_start - PREWARM_LEAD_MINS ||
+      now.totalMins > cfg.window_start
+    )
+      continue;
     const sock = activeSockets.get(userId);
     if (!sock || !cfg.active_days.has(now.day)) continue;
     if (Date.now() - (lastWarmAt.get(userId) || 0) < PREWARM_EVERY_MS) continue;

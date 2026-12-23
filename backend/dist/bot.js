@@ -37,6 +37,7 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
 };
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.sniperReady = exports.activeSockets = void 0;
+exports.fmtMins = fmtMins;
 exports.parseActiveDays = parseActiveDays;
 exports.emitLog = emitLog;
 exports.startBotForUser = startBotForUser;
@@ -60,6 +61,11 @@ exports.sniperReady = new Map();
 const activeConfigs = new Map();
 const lastWarmAt = new Map();
 const DAY_NAMES = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+function fmtMins(m) {
+    const h = Math.floor(m / 60), mm = m % 60;
+    const h12 = ((h + 11) % 12) + 1;
+    return `${h12}:${String(mm).padStart(2, "0")} ${h < 12 ? "AM" : "PM"}`;
+}
 function parseActiveDays(raw) {
     const str = typeof raw === "string" && raw.length ? raw : "1,2,3,4,5";
     return new Set(str
@@ -73,6 +79,8 @@ function toActiveConfig(user) {
         delay_tier: user.delay_tier,
         name: user.name,
         active_days: parseActiveDays(user.active_days),
+        window_start: Number.isInteger(user.window_start) ? user.window_start : WINDOW_START,
+        window_end: Number.isInteger(user.window_end) ? user.window_end : WINDOW_END,
     };
 }
 // Africa/Lagos is fixed UTC+1 (no DST) — shift once, read UTC fields. Much
@@ -206,8 +214,8 @@ function tryFire(sock, userId, source) {
         emitLog(userId, "warn", `📅 ${DAY_NAMES[now.day]} is not an active day. Holding fire.`);
         return;
     }
-    if (now.totalMins < WINDOW_START || now.totalMins > WINDOW_END) {
-        emitLog(userId, "warn", `⏰ Outside sniper window (${now.hours}:${String(now.minutes).padStart(2, "0")}). Window: 3:58 PM - 4:05 PM.`);
+    if (now.totalMins < cfg.window_start || now.totalMins > cfg.window_end) {
+        emitLog(userId, "warn", `⏰ Outside sniper window (${fmtMins(now.totalMins)}). Window: ${fmtMins(cfg.window_start)} - ${fmtMins(cfg.window_end)} WAT.`);
         return;
     }
     firedToday.set(userId, now.dateStr);
@@ -454,10 +462,10 @@ function refreshSniperReadiness(userId) {
 // device lists/sessions are fresh when the group unlocks.
 setInterval(() => {
     const now = lagosNow();
-    if (now.totalMins < WINDOW_START - PREWARM_LEAD_MINS ||
-        now.totalMins > WINDOW_START)
-        return;
     for (const [userId, cfg] of activeConfigs) {
+        if (now.totalMins < cfg.window_start - PREWARM_LEAD_MINS ||
+            now.totalMins > cfg.window_start)
+            continue;
         const sock = exports.activeSockets.get(userId);
         if (!sock || !cfg.active_days.has(now.day))
             continue;

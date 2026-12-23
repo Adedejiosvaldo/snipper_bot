@@ -11,6 +11,16 @@ const cors_1 = __importDefault(require("cors"));
 const database_1 = __importDefault(require("./database"));
 const bot_1 = require("./bot");
 const fs_1 = __importDefault(require("fs"));
+// Baileys fires some internal requests (e.g. decrypt retry receipts) without
+// awaiting them. If WhatsApp rejects one ("bad-request"), the rejection is
+// unhandled and Node would kill the process — taking the sniper offline.
+// Log and keep running instead.
+process.on("unhandledRejection", (reason) => {
+    console.error("⚠️ Unhandled rejection (ignored):", reason?.message || reason);
+});
+process.on("uncaughtException", (err) => {
+    console.error("⚠️ Uncaught exception (ignored):", err?.message || err);
+});
 const app = (0, express_1.default)();
 const server = http_1.default.createServer(app);
 const io = new socket_io_1.Server(server, { cors: { origin: "*" } });
@@ -42,21 +52,32 @@ app.post("/api/users", (req, res) => {
     const active_days = [...(0, bot_1.parseActiveDays)(days.join(","))]
         .sort()
         .join(",");
+    const toMins = (v, d) => {
+        const n = Number(v);
+        return Number.isInteger(n) && n >= 0 && n < 1440 ? n : d;
+    };
+    const window_start = toMins(req.body.window_start, 958);
+    const window_end = toMins(req.body.window_end, 965);
+    if (window_end <= window_start) {
+        return res.status(400).json({ error: "End time must be after start time." });
+    }
     const sessionStatus = (0, bot_1.getSocket)(id) ? "connected" : "disconnected";
-    database_1.default.run(`INSERT INTO users (id, name, target_group_id, delay_tier, session_status, active_days)
-         VALUES (?, ?, ?, ?, ?, ?)
+    database_1.default.run(`INSERT INTO users (id, name, target_group_id, delay_tier, session_status, active_days, window_start, window_end)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(id) DO UPDATE SET
          name=excluded.name,
          target_group_id=excluded.target_group_id,
          delay_tier=excluded.delay_tier,
-         active_days=excluded.active_days`, [id, name, target_group_id, delay_tier, sessionStatus, active_days], function (err) {
+         active_days=excluded.active_days,
+         window_start=excluded.window_start,
+         window_end=excluded.window_end`, [id, name, target_group_id, delay_tier, sessionStatus, active_days, window_start, window_end], function (err) {
         if (err) {
             return res.status(500).json({ error: err.message });
         }
         (0, bot_1.refreshSniperReadiness)(id);
         res.json({
             success: true,
-            user: { id, name, target_group_id, delay_tier, active_days },
+            user: { id, name, target_group_id, delay_tier, active_days, window_start, window_end },
         });
     });
 });

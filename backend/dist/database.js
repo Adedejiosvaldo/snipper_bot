@@ -8,7 +8,9 @@ const sqlite3_1 = __importDefault(require("sqlite3"));
 const path_1 = __importDefault(require("path"));
 const fs_1 = __importDefault(require("fs"));
 const sqlite = sqlite3_1.default.verbose();
-const dataDir = path_1.default.join(__dirname, "data");
+// Compiled file runs from /app/dist, so ".." = /app. /app/data is the Docker
+// volume (./backend/data on the host) — the DB survives rebuilds there.
+const dataDir = process.env.DATA_DIR || path_1.default.join(__dirname, "..", "data");
 if (!fs_1.default.existsSync(dataDir)) {
     fs_1.default.mkdirSync(dataDir, { recursive: true });
 }
@@ -26,11 +28,15 @@ db.serialize(() => {
             target_group_id TEXT NOT NULL,
             delay_tier INTEGER DEFAULT 0,
             session_status TEXT DEFAULT 'disconnected',
-            active_days TEXT DEFAULT '1,2,3,4,5'
+            active_days TEXT DEFAULT '1,2,3,4,5',
+            window_start INTEGER DEFAULT 958,
+            window_end INTEGER DEFAULT 965
         )
     `);
     // Migration for existing DBs (errors if column already exists — ignore)
     db.run(`ALTER TABLE users ADD COLUMN active_days TEXT DEFAULT '1,2,3,4,5'`, () => { });
+    db.run(`ALTER TABLE users ADD COLUMN window_start INTEGER DEFAULT 958`, () => { });
+    db.run(`ALTER TABLE users ADD COLUMN window_end INTEGER DEFAULT 965`, () => { });
     db.run(`
         CREATE TABLE IF NOT EXISTS user_logs (
             id         INTEGER PRIMARY KEY AUTOINCREMENT,
