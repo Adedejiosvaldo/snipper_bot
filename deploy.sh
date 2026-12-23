@@ -13,16 +13,34 @@ echo "  - /socket.io/* -> Real-time Logging"
 echo "  - /*           -> Next.js Dashboard"
 echo ""
 
-# Ask for domain
-read -p "Enter your exact subdomain (e.g., sniper.contentforge.cloud): " EXACT_DOMAIN
+# Load values from the previous deploy, if any
+SAVED_DOMAIN=""
+SAVED_PASS=""
+if [[ -f .env ]]; then
+  SAVED_DOMAIN=$(grep -E '^DOMAIN=' .env | cut -d= -f2- || true)
+  SAVED_PASS=$(grep -E '^MASTER_PASSWORD=' .env | cut -d= -f2- || true)
+fi
+
+# Ask for domain (Enter keeps the saved one)
+if [[ -n "$SAVED_DOMAIN" ]]; then
+  read -p "Subdomain [$SAVED_DOMAIN] (Enter to keep): " EXACT_DOMAIN
+  EXACT_DOMAIN=${EXACT_DOMAIN:-$SAVED_DOMAIN}
+else
+  read -p "Enter your exact subdomain (e.g., sniper.contentforge.cloud): " EXACT_DOMAIN
+fi
 
 if [[ -z "$EXACT_DOMAIN" ]]; then
   echo "Error: Domain is required to lock the Nginx proxy."
   exit 1
 fi
 
-# Ask for master password
-read -p "Enter a secure Master Password for the dashboard: " MASTER_PASS
+# Ask for master password (Enter keeps the saved one)
+if [[ -n "$SAVED_PASS" ]]; then
+  read -p "Master Password [saved] (Enter to keep): " MASTER_PASS
+  MASTER_PASS=${MASTER_PASS:-$SAVED_PASS}
+else
+  read -p "Enter a secure Master Password for the dashboard: " MASTER_PASS
+fi
 
 if [[ -z "$MASTER_PASS" ]]; then
   echo "Error: Master Password is required."
@@ -40,6 +58,7 @@ NODE_ENV=production
 # Next.js will use relative paths for API calls because Nginx intercepts /api
 NEXT_PUBLIC_API_URL=""
 MASTER_PASSWORD=$MASTER_PASS
+DOMAIN=$EXACT_DOMAIN
 EOF
 
 echo "✓ .env file created!"
@@ -62,6 +81,5 @@ echo " Deployment Complete!"
 echo "=========================================="
 echo "Your SaaS dashboard is now running on Port 8080."
 echo "URL: http://$EXACT_DOMAIN:8080"
-echo "Master Password: $MASTER_PASS"
 echo ""
 echo "To view logs, run: docker compose logs -f"
